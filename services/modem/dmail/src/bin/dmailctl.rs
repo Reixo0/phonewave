@@ -30,7 +30,8 @@ const USAGE: &str = "usage: dmailctl services
        dmailctl data up APN
        dmailctl watch
        dmailctl radio cycle
-       dmailctl volte on|off";
+       dmailctl volte on|off
+       dmailctl modes";
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
         ["radio", "cycle"] => future::block_on(radio_cycle()),
         ["volte", "on"] => future::block_on(volte(true)),
         ["volte", "off"] => future::block_on(volte(false)),
+        ["modes"] => future::block_on(modes()),
         ["sms", "routes"] => future::block_on(routes()),
         ["sms", "listen"] => future::block_on(listen()),
         ["sms", "send", number, text] => future::block_on(send(number, text)),
@@ -164,7 +166,7 @@ async fn status() -> Result {
 
     let nas = client(service::NAS).await?;
     let s = network::serving(&nas).await?;
-    let technology = network::shown_technology(&nas, &s).await?;
+    let technology = network::shown_technology(&nas, &s, nr_allowed(&nas).await).await?;
     println!("network: {}", network_line(&s, technology));
     let (usage, voice) = network::voice_preference(&nas).await?;
     println!(
@@ -210,7 +212,10 @@ async fn watch() -> Result {
     let mut last = String::new();
     loop {
         let s = network::serving(&nas).await?;
-        let line = network_line(&s, network::shown_technology(&nas, &s).await?);
+        let line = network_line(
+            &s,
+            network::shown_technology(&nas, &s, nr_allowed(&nas).await).await?,
+        );
         if line != last {
             let reject = network::sim_reject_state(&nas).await?;
             println!("{} {line}, sim reject state {reject:?}", stamp());
@@ -271,6 +276,31 @@ async fn imei(subscription: u32) -> Result<&'static str> {
     } else {
         "missing"
     })
+}
+
+/// Prints the modem's radios and the technologies it may use. Reads only.
+async fn modes() -> Result {
+    let dms = client(service::DMS).await?;
+    println!("radios: {:?}", modem::radios(&dms).await?);
+    let nas = client(service::NAS).await?;
+    match network::mode_preference(&nas).await? {
+        Some(mode) => {
+            let names = [
+                (network::MODE_GSM, "2g"),
+                (network::MODE_UMTS, "3g"),
+                (network::MODE_LTE, "4g"),
+                (network::MODE_NR5G, "5g"),
+            ];
+            let on: Vec<&str> = names
+                .iter()
+                .filter(|(bit, _)| mode & bit != 0)
+                .map(|(_, name)| *name)
+                .collect();
+            println!("mode preference: {mode:#06x} ({})", on.join(" "));
+        }
+        None => println!("mode preference: not reported"),
+    }
+    Ok(())
 }
 
 /// Puts the modem online, opens the SIM's provisioning session and, if the
@@ -598,4 +628,13 @@ async fn hold_session(signals: &mut Signals, net: &Netlink, apn: &str) -> Result
         println!("stop: {e}");
     }
     held
+}
+
+/// Whether the mode preference allows 5G (true when it cannot be read).
+async fn nr_allowed(nas: &qmi::Client) -> bool {
+    network::mode_preference(nas)
+        .await
+        .ok()
+        .flatten()
+        .is_none_or(|mode| mode & network::MODE_NR5G != 0)
 }

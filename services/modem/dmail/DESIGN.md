@@ -367,6 +367,8 @@ Changes go out as PropertiesChanged.
 | | `PinRetries` | `u` |
 | | `SimSlot` | `y`: 1 or 2, the SIM for SMS and data |
 | | `Airplane` | `b`: airplane mode; the radio stays in low power, across restarts |
+| | `FivegSupported` | `b`: the modem has 5G NR (DMS device capabilities) |
+| | `Fiveg` | `b`: 5G is among the technologies the modem may use (NAS mode preference) |
 | | `Number` | `s`: the SIM's own number as it holds it, empty if none |
 | | `Attached` | `b`: registered with packet service attached |
 | | `Ims` | `s`: off, registering, registered. Off without `[ims]`, and between attempts |
@@ -374,6 +376,7 @@ Changes go out as PropertiesChanged.
 | | `UnlockPin(s pin)` | |
 | | `SetSimSlot(y slot)` | saved, applied at once |
 | | `SetAirplane(b on)` | saved; on: data ends and the radio goes to low power; off: online again. Refused during a call |
+| | `SetFiveg(b on)` | saved; allows or stops 5G at once and each time the modem comes up (until-power-cycle mode preference, held against carrier profiles). Refused without 5G |
 | | `RestartRadio()` | radio off and on, about 2 s; refused during a call |
 | | `Restart()` | start over from `modem-setup`; refused during a call |
 | `org.dmail.Data1` | `Enabled` | `b` |

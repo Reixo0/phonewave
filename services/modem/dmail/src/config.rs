@@ -98,6 +98,7 @@ pub const DATA_ENABLED: &str = "data-enabled";
 pub const DELIVERY_REPORTS: &str = "delivery-reports";
 pub const SIM_SLOT: &str = "sim-slot";
 pub const AIRPLANE: &str = "airplane";
+pub const FIVEG: &str = "fiveg";
 /// The SIM slots a phone can have, 1-based.
 pub const SIM_SLOTS: std::ops::RangeInclusive<u8> = 1..=2;
 
@@ -113,6 +114,8 @@ pub struct Settings {
     pub sim_slot: u8,
     /// Airplane mode: the radio stays in low power. Off by default.
     pub airplane: bool,
+    /// 5G allowed (Android's NR network type); None leaves the modem's own.
+    pub fiveg: Option<bool>,
 }
 
 impl Settings {
@@ -129,6 +132,7 @@ impl Settings {
                 .filter(|s| SIM_SLOTS.contains(s))
                 .unwrap_or(1),
             airplane: read(AIRPLANE) == Some(1),
+            fiveg: read(FIVEG).map(|v| v == 1),
         }
     }
 }
@@ -169,6 +173,7 @@ mtu_max = 1492
             delivery_reports: false,
             sim_slot: 1,
             airplane: false,
+            fiveg: None,
         };
         assert_eq!(Settings::load(&dir), defaults);
         save(&dir, DATA_ENABLED, 0).unwrap();
@@ -176,6 +181,8 @@ mtu_max = 1492
         save(&dir, SIM_SLOT, 2).unwrap();
         save(&dir, AIRPLANE, 1).unwrap();
         assert!(Settings::load(&dir).airplane);
+        save(&dir, FIVEG, 0).unwrap();
+        assert_eq!(Settings::load(&dir).fiveg, Some(false));
         let saved = Settings::load(&dir);
         assert_eq!(
             (saved.data_enabled, saved.delivery_reports, saved.sim_slot),

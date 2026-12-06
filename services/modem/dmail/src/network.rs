@@ -21,7 +21,7 @@ const RADIO_GSM: u8 = 4;
 const RADIO_UMTS: u8 = 5;
 const RADIO_LTE: u8 = 8;
 const RADIO_TD_SCDMA: u8 = 9;
-const RADIO_5GNR: u8 = 12;
+pub const RADIO_5GNR: u8 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Technology {
@@ -143,10 +143,15 @@ pub fn parse_offers_nr5g(msg: &Message) -> bool {
     matches!(msg.tlv(0x4e), Some(&[1])) && !matches!(msg.tlv(0x4f), Some(&[1]))
 }
 
-/// The network type to show: LTE on a cell that offers an NR5G leg is 5G.
-pub async fn shown_technology(nas: &Client, s: &Serving) -> Result<Technology, Error> {
+/// The network type to show: LTE on a cell that offers an NR5G leg is 5G,
+/// unless 5G is turned off ([nr_allowed] false), when Android shows LTE.
+pub async fn shown_technology(
+    nas: &Client,
+    s: &Serving,
+    nr_allowed: bool,
+) -> Result<Technology, Error> {
     let technology = s.technology();
-    if technology != Technology::G4 {
+    if technology != Technology::G4 || !nr_allowed {
         return Ok(technology);
     }
     let reply = nas.call(Message::request(SYSTEM_INFO), TIMEOUT).await?;
@@ -171,6 +176,42 @@ pub const VOICE_CS_PREFERRED: u32 = 2;
 pub const VOICE_PS_PREFERRED: u32 = 3;
 /// Settings changed with this last until the modem restarts.
 const UNTIL_POWER_CYCLE: u8 = 0;
+
+/// Mode preference bits (QMI NAS RAT mode preference).
+pub const MODE_GSM: u16 = 1 << 2;
+pub const MODE_UMTS: u16 = 1 << 3;
+pub const MODE_LTE: u16 = 1 << 4;
+pub const MODE_NR5G: u16 = 1 << 6;
+
+/// The radio technologies the modem may use (mode preference); None when
+/// the modem does not say.
+pub async fn mode_preference(nas: &Client) -> Result<Option<u16>, Error> {
+    let reply = nas
+        .call(Message::request(SELECTION_PREFERENCE), TIMEOUT)
+        .await?;
+    Ok(match reply.tlv(0x11) {
+        Some(&[a, b]) => Some(u16::from_le_bytes([a, b])),
+        _ => None,
+    })
+}
+
+/// [mode] with 5G NR allowed or not.
+pub fn with_nr5g(mode: u16, on: bool) -> u16 {
+    if on {
+        mode | MODE_NR5G
+    } else {
+        mode & !MODE_NR5G
+    }
+}
+
+/// Sets the mode preference until the modem restarts; dmail sets it again
+/// each time the modem comes up.
+pub async fn set_mode_preference(nas: &Client, mode: u16) -> Result<(), Error> {
+    let msg = Message::request(SET_SELECTION_PREFERENCE)
+        .with(0x11, mode.to_le_bytes())
+        .with(0x17, [UNTIL_POWER_CYCLE]);
+    nas.call(msg, TIMEOUT).await.map(drop)
+}
 
 /// Usage (voice or data centric) and voice domain preference.
 pub async fn voice_preference(nas: &Client) -> Result<(Option<u32>, Option<u32>), Error> {

@@ -44,6 +44,8 @@ pub enum Command {
     SetSimSlot(u8, Reply),
     /// Airplane mode on (radio in low power) or off.
     SetAirplane(bool, Reply),
+    /// 5G allowed or not.
+    SetFiveg(bool, Reply),
     SetDeliveryReports(bool, Reply),
     /// Send the stored outgoing message with this id.
     Send(u64),
@@ -76,6 +78,10 @@ pub struct ModemProps {
     pub sim_slot: u8,
     /// Airplane mode: the radio is kept in low power.
     pub airplane: bool,
+    /// The modem has 5G NR.
+    pub fiveg_supported: bool,
+    /// 5G is among the technologies the modem may use.
+    pub fiveg: bool,
     pub number: String,
     pub attached: bool,
     /// VoLTE: off, registering, registered.
@@ -96,6 +102,8 @@ impl ModemProps {
             pin_retries: 0,
             sim_slot,
             airplane,
+            fiveg_supported: false,
+            fiveg: false,
             number: String::new(),
             attached: false,
             ims: "off".into(),
@@ -157,6 +165,18 @@ impl Modem {
         self.props.airplane
     }
 
+    /// The modem has 5G NR (and Fiveg can be set).
+    #[zbus(property)]
+    fn fiveg_supported(&self) -> bool {
+        self.props.fiveg_supported
+    }
+
+    /// 5G is allowed: Android's NR network type, EvolutionX's 5G switch.
+    #[zbus(property)]
+    fn fiveg(&self) -> bool {
+        self.props.fiveg
+    }
+
     /// The SIM's own number as the SIM holds it; empty when it holds none
     /// or is not open.
     #[zbus(property)]
@@ -208,6 +228,12 @@ impl Modem {
     /// puts it online. Refused during a call.
     async fn set_airplane(&self, on: bool) -> Result<(), Error> {
         ask(&self.commands, |reply| Command::SetAirplane(on, reply)).await
+    }
+
+    /// Saved; allows or stops 5G at once (the modem picks its network
+    /// again) and each time it comes up.
+    async fn set_fiveg(&self, on: bool) -> Result<(), Error> {
+        ask(&self.commands, |reply| Command::SetFiveg(on, reply)).await
     }
 
     /// Turns the radio off and on, which ends calls and data for a few
@@ -858,6 +884,12 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
             }
             if old.airplane != p.airplane {
                 m.airplane_changed(e).await?;
+            }
+            if old.fiveg_supported != p.fiveg_supported {
+                m.fiveg_supported_changed(e).await?;
+            }
+            if old.fiveg != p.fiveg {
+                m.fiveg_changed(e).await?;
             }
             if old.number != p.number {
                 m.number_changed(e).await?;

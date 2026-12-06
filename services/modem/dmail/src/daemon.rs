@@ -98,6 +98,8 @@ enum Event {
     Command(Command),
     ModemGone,
     Retry,
+    /// Time to read the network again (after a 5G change).
+    NetworkCheck,
     Stop,
 }
 
@@ -220,6 +222,11 @@ impl Daemon<'_> {
                     self.set_delivery_reports(enabled, reply).await;
                 }
                 // Applied when the modem comes up again.
+                Command::SetFiveg(on, reply) => {
+                    self.set_fiveg(on);
+                    let _ = reply.try_send(Ok(()));
+                }
+                // Applied when the modem comes up again.
                 Command::SetAirplane(on, reply) => {
                     self.set_airplane(on);
                     let _ = reply.try_send(Ok(()));
@@ -251,6 +258,11 @@ impl Daemon<'_> {
     fn set_sim_slot(&mut self, slot: u8) {
         self.settings.sim_slot = slot;
         self.save(config::SIM_SLOT, slot);
+    }
+
+    fn set_fiveg(&mut self, on: bool) {
+        self.settings.fiveg = Some(on);
+        self.save(config::FIVEG, on.into());
     }
 
     fn set_airplane(&mut self, on: bool) {
@@ -359,6 +371,7 @@ impl Daemon<'_> {
             session: None,
             retry: FIRST_RETRY,
             retry_at: None,
+            network_checks: Vec::new(),
             refused: false,
             dns: Vec::new(),
             dns_default: None,
@@ -376,6 +389,15 @@ impl Daemon<'_> {
         if life.sim == Sim::Ready {
             life.read_number(&mut props).await;
         }
+        // 5G: what the modem has, and the saved choice.
+        props.fiveg_supported = match modem::radios(&life.m.dms).await {
+            Ok(radios) => radios.contains(&modem::RADIO_NR5G),
+            Err(e) => {
+                log(format!("device capabilities: {e}"));
+                false
+            }
+        };
+        life.hold_fiveg(self, &mut props).await;
         life.refresh_network(self, &mut props).await;
         if life.sim == Sim::Ready {
             life.import_stored(self).await;
@@ -394,6 +416,7 @@ impl Daemon<'_> {
             let commands = &self.commands;
             let signals = &mut self.signals;
             let retry_at = life.retry_at;
+            let check_at = life.network_checks.last().copied();
             let event = future::or(
                 future::or(
                     async { rx.recv().await.unwrap_or(Event::ModemGone) },
@@ -404,13 +427,22 @@ impl Daemon<'_> {
                         signals.next().await;
                         Event::Stop
                     },
-                    async {
-                        match retry_at {
-                            Some(at) => Timer::at(at).await,
-                            None => future::pending::<Instant>().await,
-                        };
-                        Event::Retry
-                    },
+                    future::or(
+                        async {
+                            match retry_at {
+                                Some(at) => Timer::at(at).await,
+                                None => future::pending::<Instant>().await,
+                            };
+                            Event::Retry
+                        },
+                        async {
+                            match check_at {
+                                Some(at) => Timer::at(at).await,
+                                None => future::pending::<Instant>().await,
+                            };
+                            Event::NetworkCheck
+                        },
+                    ),
                 ),
             );
             match event.await {
@@ -437,6 +469,10 @@ impl Daemon<'_> {
                 Event::Retry => {
                     life.retry_at = None;
                     life.connect(self).await;
+                }
+                Event::NetworkCheck => {
+                    life.network_checks.pop();
+                    life.refresh_network(self, &mut props).await;
                 }
                 Event::ModemGone => break End::ModemGone,
                 Event::Stop => break End::Stop,
@@ -820,6 +856,10 @@ struct Life {
     session: Option<u32>,
     retry: Duration,
     retry_at: Option<Instant>,
+    /// When to read the network again: after 5G is turned on or off the cell
+    /// offers (or stops offering) its 5G leg some seconds later, with no
+    /// indication for it. Soonest last.
+    network_checks: Vec<Instant>,
     /// The network refused packet service: no retries until it attaches again.
     refused: bool,
     /// The session's DNS servers, and whether resolved sends every lookup to
@@ -963,7 +1003,10 @@ impl Life {
     async fn refresh_network(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
         match network::serving(&self.m.nas).await {
             Ok(s) => {
-                let technology = match network::shown_technology(&self.m.nas, &s).await {
+                // Before the SIM is read 5G counts as allowed.
+                let nr_allowed = !props.fiveg_supported || props.fiveg;
+                let technology = match network::shown_technology(&self.m.nas, &s, nr_allowed).await
+                {
                     Ok(technology) => technology,
                     Err(e) => {
                         log(format!("system info: {e}"));
@@ -1052,7 +1095,10 @@ impl Life {
             network::SERVING_SYSTEM | network::SYSTEM_INFO_IND => {
                 self.refresh_network(d, props).await;
             }
-            network::SELECTION_PREFERENCE => self.hold_voice_preference().await,
+            network::SELECTION_PREFERENCE => {
+                self.hold_voice_preference().await;
+                self.hold_fiveg(d, props).await;
+            }
             _ => {}
         }
     }
@@ -1079,6 +1125,39 @@ impl Life {
                 }
             }
             Err(e) => log(format!("voice preference: {e}")),
+        }
+    }
+
+    /// Sets the saved 5G choice if the modem's mode preference differs (it
+    /// lasts until the modem restarts, and a carrier profile may change it),
+    /// and publishes what the modem allows.
+    async fn hold_fiveg(&self, d: &Daemon<'_>, props: &mut ModemProps) {
+        if !props.fiveg_supported {
+            return;
+        }
+        let nas = &self.m.nas;
+        let mode = match network::mode_preference(nas).await {
+            Ok(Some(mode)) => mode,
+            Ok(None) => return,
+            Err(e) => {
+                log(format!("mode preference: {e}"));
+                return;
+            }
+        };
+        let mut allowed = mode & network::MODE_NR5G != 0;
+        if let Some(want) = d.settings.fiveg.filter(|&w| w != allowed) {
+            log(format!(
+                "mode preference was {mode:#06x}; 5G {}",
+                if want { "on" } else { "off" }
+            ));
+            match network::set_mode_preference(nas, network::with_nr5g(mode, want)).await {
+                Ok(()) => allowed = want,
+                Err(e) => log(format!("mode preference: {e}")),
+            }
+        }
+        if props.fiveg != allowed {
+            props.fiveg = allowed;
+            d.publish_modem(props);
         }
     }
 
@@ -1489,6 +1568,26 @@ impl Life {
             Command::SetDeliveryReports(enabled, reply) => {
                 d.set_delivery_reports(enabled, reply).await;
             }
+            Command::SetFiveg(on, reply) => {
+                if !props.fiveg_supported {
+                    let _ = reply.try_send(Err(Error::NotReady("the modem has no 5G".into())));
+                    return;
+                }
+                log(if on { "5G on" } else { "5G off" });
+                d.set_fiveg(on);
+                self.hold_fiveg(d, props).await;
+                // The network type follows at once (5G or LTE), and again
+                // as the cell's 5G leg comes or goes.
+                self.refresh_network(d, props).await;
+                let now = Instant::now();
+                self.network_checks = [15, 8, 3].map(|s| now + Duration::from_secs(s)).to_vec();
+                let done = if props.fiveg == on {
+                    Ok(())
+                } else {
+                    Err(Error::Failed("the modem refused".into()))
+                };
+                let _ = reply.try_send(done);
+            }
             Command::SetAirplane(on, reply) => {
                 if on == d.settings.airplane {
                     let _ = reply.try_send(Ok(()));
@@ -1498,7 +1597,11 @@ impl Life {
                     let _ = reply.try_send(Err(Error::NotReady("a call is on".into())));
                     return;
                 }
-                log(if on { "airplane mode on" } else { "airplane mode off" });
+                log(if on {
+                    "airplane mode on"
+                } else {
+                    "airplane mode off"
+                });
                 let failed = |e: qmi::Error| Error::Failed(format!("the modem refused: {e}"));
                 let done = if on {
                     self.end_session().await;

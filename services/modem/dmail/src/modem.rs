@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::qmi::{Client, Error, Message};
 
+const GET_CAPABILITIES: u16 = 0x20;
 const GET_MSISDN: u16 = 0x24;
 const GET_IDS: u16 = 0x25;
 const GET_OPERATING_MODE: u16 = 0x2d;
@@ -11,6 +12,8 @@ const SET_OPERATING_MODE: u16 = 0x2e;
 const BIND_SUBSCRIPTION: u16 = 0x54;
 pub const ONLINE: u8 = 0;
 pub const LOW_POWER: u8 = 1;
+/// 5G NR in DMS's radio interface numbers (NAS numbers it 12).
+pub const RADIO_NR5G: u8 = 10;
 /// The QMI error for data the SIM does not hold.
 const NOT_PROVISIONED: u16 = 0x10;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,6 +54,25 @@ pub async fn set_low_power(dms: &Client) -> Result<(), Error> {
 async fn set_mode(dms: &Client, mode: u8) -> Result<(), Error> {
     let msg = Message::request(SET_OPERATING_MODE).with(0x01, [mode]);
     dms.call(msg, TIMEOUT).await.map(drop)
+}
+
+/// The radio interfaces the modem has (QMI radio interface numbers: 4 GSM,
+/// 5 UMTS, 8 LTE, 9 TD-SCDMA, [RADIO_NR5G]), from Get Device Capabilities.
+pub async fn radios(dms: &Client) -> Result<Vec<u8>, Error> {
+    let reply = dms
+        .call(Message::request(GET_CAPABILITIES), TIMEOUT)
+        .await?;
+    // Max TX and RX rates (u32 each), data service and SIM capability (u8
+    // each), then the count and the list.
+    match reply.tlv(0x01) {
+        Some(caps) if caps.len() >= 11 => {
+            let count = caps[10] as usize;
+            caps.get(11..11 + count)
+                .map(<[u8]>::to_vec)
+                .ok_or(Error::Malformed("device capabilities"))
+        }
+        _ => Err(Error::Malformed("device capabilities")),
+    }
 }
 
 /// The SIM's own number, if it holds one.
