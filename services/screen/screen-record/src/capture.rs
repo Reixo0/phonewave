@@ -90,9 +90,19 @@ struct State {
     frame: Option<FrameResult>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AudioSource {
+    #[default]
+    None,
+    Internal,
+    Mic,
+    Both,
+}
+
 pub struct Options {
     pub size: u32,
     pub fps: u32,
+    pub audio: AudioSource,
     /// A hardware H.264 encoder, used when it opens.
     pub hardware: Option<Hardware>,
     /// ffmpeg arguments that encode raw frames when no hardware encoder is
@@ -112,6 +122,7 @@ pub fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, 
     let mut options = Options {
         size: 720,
         fps: 60,
+        audio: AudioSource::None,
         hardware: None,
         codec: Vec::new(),
         ffmpeg: Vec::new(),
@@ -975,23 +986,97 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg.args(["-hide_banner", "-loglevel", "warning", "-nostdin"]);
     if hardware.is_some() {
+        ffmpeg.args(["-f", "h264", "-i", "pipe:0"]);
+    } else {
+        ffmpeg
+            .args(["-f", "rawvideo", "-pixel_format", "rgb0"])
+            .args(["-video_size", &format!("{width}x{height}")])
+            .args(["-framerate", &fps, "-i", "pipe:0"]);
+    }
+    match options.audio {
+        AudioSource::None => {}
+        AudioSource::Internal => {
+            ffmpeg.args([
+                "-thread_queue_size",
+                "1024",
+                "-f",
+                "pulse",
+                "-i",
+                "@DEFAULT_MONITOR@",
+            ]);
+        }
+        AudioSource::Mic => {
+            ffmpeg.args([
+                "-thread_queue_size",
+                "1024",
+                "-f",
+                "pulse",
+                "-i",
+                "@DEFAULT_SOURCE@",
+            ]);
+        }
+        AudioSource::Both => {
+            ffmpeg.args([
+                "-thread_queue_size",
+                "1024",
+                "-f",
+                "pulse",
+                "-i",
+                "@DEFAULT_MONITOR@",
+                "-thread_queue_size",
+                "1024",
+                "-f",
+                "pulse",
+                "-i",
+                "@DEFAULT_SOURCE@",
+            ]);
+        }
+    }
+    if hardware.is_some() {
         // Each frame takes the next tick, and the stream's own timing says
         // so: H.264 ticks at twice the frame rate, which Iris writes as the
         // frame rate itself.
         let tick = format!("1/({fps}*TB)");
         ffmpeg
-            .args(["-f", "h264", "-i", "pipe:0", "-c:v", "copy", "-bsf:v"])
+            .args(["-c:v", "copy", "-bsf:v"])
             .arg(format!(
                 "h264_metadata=tick_rate={},setts=ts=N*{tick}:duration={tick}",
                 options.fps * 2
             ))
             .args(["-video_track_timescale", &fps]);
     } else {
-        ffmpeg
-            .args(["-f", "rawvideo", "-pixel_format", "rgb0"])
-            .args(["-video_size", &format!("{width}x{height}")])
-            .args(["-framerate", &fps, "-i", "pipe:0"])
-            .args(&options.codec);
+        ffmpeg.args(&options.codec);
+    }
+    match options.audio {
+        AudioSource::None => {}
+        AudioSource::Internal | AudioSource::Mic => {
+            ffmpeg.args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-shortest",
+            ]);
+        }
+        AudioSource::Both => {
+            ffmpeg.args([
+                "-filter_complex",
+                "[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=0[a]",
+                "-map",
+                "0:v:0",
+                "-map",
+                "[a]",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-shortest",
+            ]);
+        }
     }
     eprintln!(
         "screen-record: {source_width}x{source_height} -> {width}x{height} at {fps} fps, {}",

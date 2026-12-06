@@ -19,9 +19,41 @@ use std::path::{Path, PathBuf};
 
 /// The shorter side of a recording.
 const SIZE: u32 = 1080;
+const LOW_QUALITY_SIZE: u32 = 720;
 const FPS: u32 = 60;
+const LOW_QUALITY_FPS: u32 = 30;
 /// What the hardware encoder aims at: screen text stays sharp at 1080p60.
 const BITRATE: u32 = 20_000_000;
+const LOW_QUALITY_BITRATE: u32 = 4_000_000;
+
+struct RecordSettings {
+    audio: capture::AudioSource,
+    low_quality: bool,
+}
+
+fn parse_record_settings(mut args: impl Iterator<Item = String>) -> Result<RecordSettings, Box<dyn Error>> {
+    let mut settings = RecordSettings {
+        audio: capture::AudioSource::None,
+        low_quality: false,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--audio" => {
+                let value = args.next().ok_or("--audio needs a value")?;
+                settings.audio = match value.as_str() {
+                    "none" => capture::AudioSource::None,
+                    "internal" => capture::AudioSource::Internal,
+                    "mic" => capture::AudioSource::Mic,
+                    "both" => capture::AudioSource::Both,
+                    other => return Err(format!("unknown audio source {other}").into()),
+                };
+            }
+            "--low-quality" => settings.low_quality = true,
+            other => return Err(format!("unknown argument {other}").into()),
+        }
+    }
+    Ok(settings)
+}
 
 /// Without a hardware encoder, x264 at its fastest preset, which keeps
 /// 1080p60 on one big core with room to spare.
@@ -41,10 +73,17 @@ const ENCODE: [&str; 10] = [
 fn main() {
     let mut args = std::env::args().skip(1);
     let result = match args.next().as_deref() {
-        None | Some("toggle") => toggle(),
+        None => toggle(RecordSettings {
+            audio: capture::AudioSource::None,
+            low_quality: false,
+        }),
+        Some("toggle") => parse_record_settings(args).and_then(toggle),
+        Some("start") => parse_record_settings(args).and_then(start),
         Some("stop") => stop().map(drop),
         Some("capture") => capture::parse_options(args).and_then(capture::run),
-        Some(other) => Err(format!("unknown command {other}; use toggle, stop or capture").into()),
+        Some(other) => {
+            Err(format!("unknown command {other}; use start, toggle, stop or capture").into())
+        }
     };
     if let Err(error) = result {
         eprintln!("screen-record: {error}");
@@ -96,14 +135,21 @@ fn stop() -> Result<bool, Box<dyn Error>> {
     Ok(true)
 }
 
-fn toggle() -> Result<(), Box<dyn Error>> {
+fn toggle(settings: RecordSettings) -> Result<(), Box<dyn Error>> {
     match lock()? {
-        Some(lock) => record(lock),
+        Some(lock) => record(lock, settings),
         None => stop().map(drop),
     }
 }
 
-fn record(_lock: File) -> Result<(), Box<dyn Error>> {
+fn start(settings: RecordSettings) -> Result<(), Box<dyn Error>> {
+    match lock()? {
+        Some(lock) => record(lock, settings),
+        None => Ok(()),
+    }
+}
+
+fn record(_lock: File, settings: RecordSettings) -> Result<(), Box<dyn Error>> {
     let folder = Path::new(&std::env::var_os("HOME").ok_or("HOME is not set")?)
         .join("Videos/Screen recordings");
     fs::create_dir_all(&folder)?;
@@ -115,14 +161,27 @@ fn record(_lock: File) -> Result<(), Box<dyn Error>> {
         format!("{}\n{}\n", std::process::id(), file.display()),
     )?;
     fs::rename(&written, &state)?;
+    let (size, fps, default_bitrate, crf) = if settings.low_quality {
+        (LOW_QUALITY_SIZE, LOW_QUALITY_FPS, LOW_QUALITY_BITRATE, "28")
+    } else {
+        (SIZE, FPS, BITRATE, "20")
+    };
+    let mut codec: Vec<String> = ENCODE.iter().map(|arg| (*arg).to_owned()).collect();
+    if let Some(slot) = codec.iter_mut().skip_while(|a| *a != "-crf").nth(1) {
+        *slot = crf.to_owned();
+    }
     let result = capture::run(capture::Options {
-        size: SIZE,
-        fps: FPS,
+        size,
+        fps,
+        audio: settings.audio,
         hardware: v4l2::find_h264_encoder().map(|device| capture::Hardware {
             device,
-            bitrate: std::env::var("SR_BITRATE").ok().and_then(|b| b.parse().ok()).unwrap_or(BITRATE),
+            bitrate: std::env::var("SR_BITRATE")
+                .ok()
+                .and_then(|b| b.parse().ok())
+                .unwrap_or(default_bitrate),
         }),
-        codec: ENCODE.iter().map(|arg| (*arg).to_owned()).collect(),
+        codec,
         ffmpeg: vec![
             "-movflags".into(),
             "+faststart".into(),
