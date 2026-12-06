@@ -45,7 +45,7 @@ needs it, the rmnet link needs CAP_NET_ADMIN, and it opens QRTR sockets.
    No script: dmail goes straight on. Aston has one, roadstr has none.
 2. dmail waits for the QRTR services it uses: DMS, UIM, NAS, WDS, WMS, DPM,
    WDA, Voice. Not all of them within 30 s: `failed`.
-3. DMS: operating mode online.
+3. DMS: operating mode online, or low power while airplane mode is on.
 4. NAS: usage data-centric, voice over 2G/3G preferred, until the modem
    restarts. The carrier profile the modem picks (Iliad's VoLTE one on aston)
    makes it voice-centric with VoLTE preferred. While IMS is not running, the
@@ -359,19 +359,21 @@ Changes go out as PropertiesChanged.
 
 | Interface | Member | Type |
 |---|---|---|
-| `org.dmail.Modem1` | `State` | `s`: off, starting, no-sim, locked, searching, registered, failed |
+| `org.dmail.Modem1` | `State` | `s`: off (airplane mode), starting, no-sim, locked, searching, registered, failed |
 | | `Technology` | `s`: none, 2g, 3g, 4g, 5g |
 | | `Signal` | `y`: 0–100 |
 | | `Operator` | `s` |
 | | `Roaming` | `b` |
 | | `PinRetries` | `u` |
 | | `SimSlot` | `y`: 1 or 2, the SIM for SMS and data |
+| | `Airplane` | `b`: airplane mode; the radio stays in low power, across restarts |
 | | `Number` | `s`: the SIM's own number as it holds it, empty if none |
 | | `Attached` | `b`: registered with packet service attached |
 | | `Ims` | `s`: off, registering, registered. Off without `[ims]`, and between attempts |
 | | `LastReject` | `(sx)`: the last refused registration in words, and when; empty and 0 for none. Kept across `Restart` |
 | | `UnlockPin(s pin)` | |
 | | `SetSimSlot(y slot)` | saved, applied at once |
+| | `SetAirplane(b on)` | saved; on: data ends and the radio goes to low power; off: online again. Refused during a call |
 | | `RestartRadio()` | radio off and on, about 2 s; refused during a call |
 | | `Restart()` | start over from `modem-setup`; refused during a call |
 | `org.dmail.Data1` | `Enabled` | `b` |

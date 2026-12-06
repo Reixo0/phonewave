@@ -10,7 +10,7 @@ const GET_OPERATING_MODE: u16 = 0x2d;
 const SET_OPERATING_MODE: u16 = 0x2e;
 const BIND_SUBSCRIPTION: u16 = 0x54;
 pub const ONLINE: u8 = 0;
-const LOW_POWER: u8 = 1;
+pub const LOW_POWER: u8 = 1;
 /// The QMI error for data the SIM does not hold.
 const NOT_PROVISIONED: u16 = 0x10;
 const TIMEOUT: Duration = Duration::from_secs(10);

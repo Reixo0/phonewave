@@ -42,6 +42,8 @@ pub enum Command {
     /// Start the modem over, from its setup.
     Restart(Reply),
     SetSimSlot(u8, Reply),
+    /// Airplane mode on (radio in low power) or off.
+    SetAirplane(bool, Reply),
     SetDeliveryReports(bool, Reply),
     /// Send the stored outgoing message with this id.
     Send(u64),
@@ -72,6 +74,8 @@ pub struct ModemProps {
     pub roaming: bool,
     pub pin_retries: u32,
     pub sim_slot: u8,
+    /// Airplane mode: the radio is kept in low power.
+    pub airplane: bool,
     pub number: String,
     pub attached: bool,
     /// VoLTE: off, registering, registered.
@@ -82,7 +86,7 @@ pub struct ModemProps {
 
 impl ModemProps {
     /// A modem coming up, with the SIM in `sim_slot`.
-    pub fn starting(sim_slot: u8) -> Self {
+    pub fn starting(sim_slot: u8, airplane: bool) -> Self {
         Self {
             state: "starting".into(),
             technology: "none".into(),
@@ -91,6 +95,7 @@ impl ModemProps {
             roaming: false,
             pin_retries: 0,
             sim_slot,
+            airplane,
             number: String::new(),
             attached: false,
             ims: "off".into(),
@@ -106,7 +111,8 @@ pub struct Modem {
 
 #[interface(name = "org.dmail.Modem1")]
 impl Modem {
-    /// off, starting, no-sim, locked, searching, registered or failed.
+    /// off (airplane mode), starting, no-sim, locked, searching, registered
+    /// or failed.
     #[zbus(property)]
     fn state(&self) -> String {
         self.props.state.clone()
@@ -143,6 +149,12 @@ impl Modem {
     #[zbus(property)]
     fn sim_slot(&self) -> u8 {
         self.props.sim_slot
+    }
+
+    /// Airplane mode: the radio stays in low power, across restarts.
+    #[zbus(property)]
+    fn airplane(&self) -> bool {
+        self.props.airplane
     }
 
     /// The SIM's own number as the SIM holds it; empty when it holds none
@@ -190,6 +202,12 @@ impl Modem {
             )));
         }
         ask(&self.commands, |reply| Command::SetSimSlot(slot, reply)).await
+    }
+
+    /// Saved. On puts the radio in low power, which ends mobile data; off
+    /// puts it online. Refused during a call.
+    async fn set_airplane(&self, on: bool) -> Result<(), Error> {
+        ask(&self.commands, |reply| Command::SetAirplane(on, reply)).await
     }
 
     /// Turns the radio off and on, which ends calls and data for a few
@@ -685,7 +703,7 @@ impl Bus {
         store: Arc<Mutex<Store>>,
         settings: Settings,
     ) -> zbus::Result<Self> {
-        let modem = ModemProps::starting(settings.sim_slot);
+        let modem = ModemProps::starting(settings.sim_slot, settings.airplane);
         let data = DataProps {
             enabled: settings.data_enabled,
             state: if settings.data_enabled {
@@ -837,6 +855,9 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
             }
             if old.sim_slot != p.sim_slot {
                 m.sim_slot_changed(e).await?;
+            }
+            if old.airplane != p.airplane {
+                m.airplane_changed(e).await?;
             }
             if old.number != p.number {
                 m.number_changed(e).await?;

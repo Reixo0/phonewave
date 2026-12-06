@@ -145,7 +145,7 @@ impl Daemon<'_> {
             let props = ModemProps {
                 state: "failed".into(),
                 last_reject: self.bus.last_reject(),
-                ..ModemProps::starting(self.settings.sim_slot)
+                ..ModemProps::starting(self.settings.sim_slot, self.settings.airplane)
             };
             self.publish_modem(&props);
             self.publish_data("failed");
@@ -212,12 +212,22 @@ impl Daemon<'_> {
                     let _ = reply.try_send(Ok(()));
                     let props = ModemProps {
                         state: "failed".into(),
-                        ..ModemProps::starting(slot)
+                        ..ModemProps::starting(slot, self.settings.airplane)
                     };
                     self.publish_modem(&props);
                 }
                 Command::SetDeliveryReports(enabled, reply) => {
                     self.set_delivery_reports(enabled, reply).await;
+                }
+                // Applied when the modem comes up again.
+                Command::SetAirplane(on, reply) => {
+                    self.set_airplane(on);
+                    let _ = reply.try_send(Ok(()));
+                    let props = ModemProps {
+                        state: "failed".into(),
+                        ..ModemProps::starting(self.settings.sim_slot, on)
+                    };
+                    self.publish_modem(&props);
                 }
                 Command::Send(id) => fail_send(&self.bus, &self.store, id).await,
                 Command::Dial(_, reply) => {
@@ -241,6 +251,11 @@ impl Daemon<'_> {
     fn set_sim_slot(&mut self, slot: u8) {
         self.settings.sim_slot = slot;
         self.save(config::SIM_SLOT, slot);
+    }
+
+    fn set_airplane(&mut self, on: bool) {
+        self.settings.airplane = on;
+        self.save(config::AIRPLANE, on.into());
     }
 
     async fn set_delivery_reports(&mut self, enabled: bool, reply: Reply) {
@@ -281,7 +296,7 @@ impl Daemon<'_> {
     async fn life(&mut self) -> Result<End, String> {
         let mut props = ModemProps {
             last_reject: self.bus.last_reject(),
-            ..ModemProps::starting(self.settings.sim_slot)
+            ..ModemProps::starting(self.settings.sim_slot, self.settings.airplane)
         };
         self.publish_modem(&props);
         run_setup().await?;
@@ -308,8 +323,9 @@ impl Daemon<'_> {
             let _ = rx.recv().await;
             Ok(false)
         };
+        let airplane = self.settings.airplane;
         let up = async {
-            when_ready(|| configure(&m))
+            when_ready(|| configure(&m, airplane))
                 .await
                 .map(|()| true)
                 .map_err(|(step, e)| format!("{step}: {e}"))
@@ -477,13 +493,18 @@ where
     }
 }
 
-/// Puts the modem online and asks for the indications dmail follows. Every
-/// step is safe to repeat. Errors carry the step.
-async fn configure(m: &Modem) -> Result<(), (&'static str, qmi::Error)> {
+/// Puts the modem online (in low power for airplane mode) and asks for the
+/// indications dmail follows. Every step is safe to repeat. Errors carry the
+/// step.
+async fn configure(m: &Modem, airplane: bool) -> Result<(), (&'static str, qmi::Error)> {
     let mode = modem::operating_mode(&m.dms)
         .await
         .map_err(|e| ("operating mode", e))?;
-    if mode != modem::ONLINE {
+    if airplane && mode != modem::LOW_POWER {
+        modem::set_low_power(&m.dms)
+            .await
+            .map_err(|e| ("airplane mode", e))?;
+    } else if !airplane && mode != modem::ONLINE {
         modem::set_online(&m.dms)
             .await
             .map_err(|e| ("going online", e))?;
@@ -959,6 +980,7 @@ impl Life {
                 };
                 props.roaming = s.registered() && s.roaming.unwrap_or(false);
                 props.state = match self.sim {
+                    _ if d.settings.airplane => "off",
                     Sim::Missing => "no-sim",
                     Sim::Locked => "locked",
                     Sim::Ready if s.registered() => "registered",
@@ -1184,7 +1206,7 @@ impl Life {
 
     /// Brings the session up if it is wanted and possible.
     async fn connect(&mut self, d: &Daemon<'_>) {
-        if !d.settings.data_enabled {
+        if !d.settings.data_enabled || d.settings.airplane {
             d.publish_data("off");
             return;
         }
@@ -1466,6 +1488,40 @@ impl Life {
             }
             Command::SetDeliveryReports(enabled, reply) => {
                 d.set_delivery_reports(enabled, reply).await;
+            }
+            Command::SetAirplane(on, reply) => {
+                if on == d.settings.airplane {
+                    let _ = reply.try_send(Ok(()));
+                    return;
+                }
+                if !self.calls.is_empty() {
+                    let _ = reply.try_send(Err(Error::NotReady("a call is on".into())));
+                    return;
+                }
+                log(if on { "airplane mode on" } else { "airplane mode off" });
+                let failed = |e: qmi::Error| Error::Failed(format!("the modem refused: {e}"));
+                let done = if on {
+                    self.end_session().await;
+                    modem::set_low_power(&self.m.dms).await.map_err(failed)
+                } else {
+                    modem::set_online(&self.m.dms).await.map_err(failed)
+                };
+                let switched = done.is_ok();
+                let _ = reply.try_send(done);
+                if !switched {
+                    return;
+                }
+                d.set_airplane(on);
+                props.airplane = on;
+                if on {
+                    props.state = "off".into();
+                    props.signal = 0;
+                } else {
+                    self.refused = false;
+                    self.retry = FIRST_RETRY;
+                }
+                self.refresh_network(d, props).await;
+                self.connect(d).await;
             }
             Command::Dial(number, reply) => {
                 let id = voice::dial(&self.m.voice, &number).await;
