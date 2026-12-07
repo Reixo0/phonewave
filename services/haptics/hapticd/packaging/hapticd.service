@@ -1,6 +1,6 @@
 [Unit]
 Description=Linux haptics service
-After=dbus.service
+After=dbus.service systemd-udev-trigger.service
 
 [Service]
 Type=dbus

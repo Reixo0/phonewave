@@ -203,6 +203,23 @@ pub fn spawn(config: Config) -> Result<(Handle, thread::JoinHandle<()>), String>
     let worker = thread::Builder::new()
         .name("haptic-output".into())
         .spawn(move || {
+            const EMPTY_RESCAN_INTERVAL: Duration = Duration::from_millis(500);
+            let mut last_empty_scan = Instant::now();
+            let mut ensure_discovered = |engine: &mut Engine, immediate: bool| {
+                if !engine.devices.is_empty() {
+                    return;
+                }
+                if !immediate && last_empty_scan.elapsed() < EMPTY_RESCAN_INTERVAL {
+                    return;
+                }
+                last_empty_scan = Instant::now();
+                if let Ok(devices) = backend::discover(&config)
+                    && !devices.is_empty()
+                {
+                    eprintln!("hapticd: {} actuator(s) available", devices.len());
+                    engine.devices = devices;
+                }
+            };
             loop {
                 engine.tick(Instant::now());
                 let deadline = engine.effects.values().map(|e| e.deadline).min();
@@ -227,6 +244,7 @@ pub fn spawn(config: Config) -> Result<(Handle, thread::JoinHandle<()>), String>
                         steps,
                         reply,
                     } => {
+                        ensure_discovered(&mut engine, false);
                         let result = if alive.load(Ordering::Acquire) {
                             engine.play(owner, device, steps, Instant::now())
                         } else {
@@ -239,6 +257,7 @@ pub fn spawn(config: Config) -> Result<(Handle, thread::JoinHandle<()>), String>
                     }
                     Command::Disconnect(owner) => engine.disconnect(&owner),
                     Command::List(reply) => {
+                        ensure_discovered(&mut engine, true);
                         let _ = reply.try_send(Ok(engine
                             .devices
                             .values()
